@@ -1,684 +1,93 @@
-config.py
-BASE_URL = "https://portal.dom.gosuslugi.ru"
-
-DEFAULT_HEADERS = {
-    "Accept": "application/json",
-    "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
-    "Content-Type": "application/json",
-    "DNT": "1",
-    "Origin": "https://portal.dom.gosuslugi.ru",
-    "Referer": "https://portal.dom.gosuslugi.ru/",
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
-    "Sec-Fetch-Site": "same-origin",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
-    "sec-ch-ua": '"Chromium";v="158", "Not.A/Brand";v="24", "Brave";v="158"',
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-    "sec-gpc": "1",
-}
-
-# Куки из твоего браузера.
-# httpx автоматически отправит их с первым запросом.
-DEFAULT_COOKIES = {
-    "suimSessionGuid": "33fd86c1-a9b5-4657-a0c3-ce74afb4d8c6",
-    "session-cookie": "18ebd8f1165e18c17c6c6bd9beb261f5af90474c526eb6a3f12b684b00ffda9c6568e68b54468d163b6c024084d0b11d",
-    "gis-auth-token": "eyJhbGciOiJub25lIn0.eyJqdGkiOiJhNjc3ZTdmOC05Mzk5LTRhMjItOTFiNS05MzY4ZTVmY2VkNTAifQ.",
-    "modalClosed": "true",
-    "totalTime": "300",
-}
-
-# Для гос. порталов лучше держать задержку побольше, чтобы не словить бан по IP
-REQUEST_DELAY = 1.5
-MAX_RETRIES = 3
-
-client.py
-import httpx
-import time
-from loguru import logger
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
-from parser.config import BASE_URL, DEFAULT_HEADERS, DEFAULT_COOKIES, REQUEST_DELAY, MAX_RETRIES
-
-
-class GisZhkhClient:
-    def __init__(self):
-        self.client = httpx.Client(
-            base_url=BASE_URL,
-            headers=DEFAULT_HEADERS,
-            cookies=DEFAULT_COOKIES,
-            timeout=30.0,
-            follow_redirects=True
-        )
-        self._last_request_time = 0
-
-    def _throttle(self):
-        elapsed = time.time() - self._last_request_time
-        if elapsed < REQUEST_DELAY:
-            time.sleep(REQUEST_DELAY - elapsed)
-        self._last_request_time = time.time()
-
-    @retry(
-        stop=stop_after_attempt(MAX_RETRIES),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_exception_type((httpx.HTTPError, httpx.TimeoutException)),
-        reraise=True
-    )
-    def request(self, method: str, url: str, headers: dict = None, **kwargs) -> dict:
-        self._throttle()
-        final_headers = DEFAULT_HEADERS.copy()
-        if headers:
-            final_headers.update(headers)
-
-        logger.debug(f"Отправка {method} запроса к: {url}")
-        response = self.client.request(method, url, headers=final_headers, **kwargs)
-        response.raise_for_status()
-        return response.json()
-
-    def get_html(self, url: str) -> str:
-        """Получает сырой HTML-код страницы с правильными заголовками для Next.js"""
-        self._throttle()
-        html_headers = {
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
-            "Cache-Control": "max-age=0",
-            "DNT": "1",
-            "Referer": "https://portal.dom.gosuslugi.ru/",
-            "Sec-Fetch-Dest": "document",
-            "Sec-Fetch-Mode": "navigate",
-            "Sec-Fetch-Site": "same-origin",
-            "Sec-Fetch-User": "?1",
-            "Upgrade-Insecure-Requests": "1",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
-            "sec-ch-ua": '"Chromium";v="158", "Not.A/Brand";v="24", "Brave";v="158"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
-            "sec-gpc": "1"
-        }
-        logger.debug(f"Запрос HTML страницы: {url}")
-        response = self.client.get(url, headers=html_headers)
-        response.raise_for_status()
-        return response.text
-
-    def close(self):
-        self.client.close()
-
-endpoints.py
-import re
-import json
-import uuid
-from loguru import logger
-from typing import List, Optional
-from bs4 import BeautifulSoup
-from parser.client import GisZhkhClient
-from parser.models import HouseResult, ManagementCompany, UtilityProvider
-from typing import Optional, Dict
-
-class GisAdminAPI:
-    def __init__(self, client: GisZhkhClient):
-        self.client = client
-        # Словари для кэширования: ключ = ID организации, значение = объект данных
-        self.uk_cache: Dict[str, ManagementCompany] = {}
-        self.provider_cache: Dict[str, UtilityProvider] = {}
-
-    def search_house_by_address(self, address: str) -> HouseResult:
-        """
-        Шаг 1: Поиск дома через Suggest API.
-        """
-        logger.info(f"Ищу дом по адресу (suggest): {address}")
-
-        payload = {
-            "appName": "ГИС ЖКХ",
-            "reqId": "ГИС ЖКХ",
-            "rmFedCities": True,
-            "woFlat": True,
-            "addr": address
-        }
-
-        try:
-            response_json = self.client.request("POST", "/gispa/suggest/api/v4_6", json=payload)
-
-            house_result = HouseResult(
-                address=address,
-                raw_suggest_response=response_json
-            )
-
-            # Парсим массив найденных адресов
-            addr_list = response_json.get("addr", [])
-            house_result.found_addresses_count = len(addr_list)
-
-            if not addr_list:
-                logger.warning(f"По адресу '{address}' не найдено ни одного совпадения")
-                house_result.error = "Адрес не найден"
-                return house_result
-
-            # Сохраняем все найденные адреса
-            house_result.all_found_addresses = [
-                item.get("outAddr", "Неизвестный адрес") for item in addr_list
-            ]
-
-            # Выбираем первый адрес (addr[0])
-            selected_addr = addr_list[0]
-            house_result.selected_address_formatted = selected_addr.get("outAddr")
-
-            # Извлекаем GUID из элементов
-            # ВАЖНО: Если структура изменится, проверь логику поиска элементов здесь
-            elements = selected_addr.get("elements", [])
-
-            region_fias_id = None
-            house_fias_id = None
-
-            for element in elements:
-                level = element.get("level")
-                guid = element.get("guid")
-
-                if level == 1:  # Регион (область/край/республика)
-                    region_fias_id = guid
-                    logger.debug(f"Найден регион: {element.get('val')} (GUID: {guid})")
-                elif level == 8:  # Дом
-                    house_fias_id = guid
-                    logger.debug(f"Найден дом: {element.get('val')} (GUID: {guid})")
-
-            # Проверяем, что нашли оба ID
-            if not region_fias_id or not house_fias_id:
-                error_msg = f"Не удалось извлечь region_fias_id или house_fias_id. Найдено: region={region_fias_id}, house={house_fias_id}"
-                logger.error(error_msg)
-                house_result.error = error_msg
-                return house_result
-
-            # Теперь делаем запрос на получение house_id
-            house_id = self._get_house_id(region_fias_id, house_fias_id)
-            house_result.house_id = house_id
-
-            if not house_id:
-                house_result.error = "Не удалось получить house_id из API"
-
-            return house_result
-
-        except Exception as e:
-            logger.error(f"Ошибка при поиске адреса {address}: {e}")
-            return HouseResult(address=address, error=str(e))
-
-    def _get_house_id(self, region_fias_id: str, house_fias_id: str) -> Optional[str]:
-        """
-        Шаг 2: Получение house_id через searchController.houseSearch.
-        """
-        logger.info(f"Получаю house_id для region={region_fias_id}, house={house_fias_id}")
-
-        payload = {
-            "id": 1,
-            "method": "searchController.houseSearch",
-            "params": {
-                "region_fias_id": region_fias_id,
-                "house_fias_id": house_fias_id
-            },
-            "jsonrpc": "2.0"
-        }
-
-        # Генерируем уникальные GUID для заголовков
-        request_guid = str(uuid.uuid4())
-        session_guid = "33fd86c1-a9b5-4657-a0c3-ce74afb4d8c6"  # Из твоего браузера
-
-        # Добавляем специфичные заголовки для этого запроса
-        headers = {
-            "Request-Guid": request_guid,
-            "Session-Guid": session_guid
-        }
-
-        try:
-            response_json = self.client.request("POST", "/api", json=payload, headers=headers)
-
-            # Извлекаем house_id из ответа
-            # Структура: {"id": 1, "result": {"id": "house_id"}, "jsonrpc": "2.0"}
-            result = response_json.get("result", {})
-            house_id = result.get("id")
-
-            if not house_id:
-                logger.error(f"В ответе отсутствует result.id. Ответ: {response_json}")
-                return None
-
-            logger.info(f"Успешно получен house_id: {house_id}")
-            return house_id
-
-        except Exception as e:
-            logger.error(f"Ошибка при получении house_id: {e}")
-            return None
-
-    def get_house_details(self, house_result: HouseResult) -> HouseResult:
-        """
-        Шаг 3: Получение ID организаций из __NEXT_DATA__ и запрос их деталей через API.
-        """
-        if not house_result.house_id:
-            logger.warning(f"Нет house_id для получения деталей дома {house_result.address}")
-            return house_result
-
-        logger.info(f"Парсинг страницы дома ID: {house_result.house_id}")
-        house_url = f"/home/{house_result.house_id}"
-
-        try:
-            html_content = self.client.get_html(house_url)
-            match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html_content)
-            if not match:
-                logger.error(f"Не удалось найти __NEXT_DATA__ на странице дома {house_result.house_id}")
-                house_result.error = "Не найдены данные страницы (Next.js data)"
-                return house_result
-
-            next_data = json.loads(match.group(1))
-            house_data = next_data.get("props", {}).get("pageProps", {}).get("result", {}).get("house", {})
-
-            if not house_data:
-                house_result.error = "Не найдены данные дома в Next.js"
-                return house_result
-
-            # 2. Получаем Управляющую Организацию (с кэшем)
-            mgmt_org = house_data.get("managementOrganization")
-            if mgmt_org and mgmt_org.get("id"):
-                house_result.uo = self._get_management_org_details(mgmt_org["id"])
-
-            # 2. Получаем маппинг "ID организации -> Название услуги"
-            service_map = self._get_utility_services_map(house_data)
-
-            # 3. Собираем список всех поставщиков для обработки
-            providers_to_process = []
-            for rso in house_data.get("resourceProvisionOrganizationList", []):
-                if rso.get("id"):
-                    providers_to_process.append({"id": rso["id"], "type": "RSO", "name": rso.get("shortName", "")})
-
-            tko_org = house_data.get("tkoOrganization")
-            if tko_org and tko_org.get("id"):
-                providers_to_process.append({"id": tko_org["id"], "type": "TKO", "name": tko_org.get("shortName", "")})
-
-            # 4. Парсим HTML каждого поставщика (с кэшем)
-            for prov in providers_to_process:
-                service_name = service_map.get(prov["id"], "Коммунальная услуга")
-
-                provider_details = self._get_provider_details_from_html(
-                    provider_id=prov["id"],
-                    house_id=house_result.house_id,
-                    provider_type=prov["type"],
-                    service_type=service_name,
-                    default_name=prov["name"]
-                )
-
-                if provider_details:
-                    house_result.providers.append(provider_details)
-
-            logger.info(f"✅ Дом {house_result.house_id} обработан. УК: {house_result.uo.name if house_result.uo else 'Нет'}, Поставщиков: {len(house_result.providers)}")
-            return house_result
-
-        except Exception as e:
-            logger.error(f"Ошибка при получении деталей дома {house_result.house_id}: {e}")
-            house_result.error = str(e)
-            return house_result
-
-    def _get_utility_services_map(self, house_data: dict) -> dict:
-        """
-        Делает запрос к houseController.getHouseUtilityProviders и возвращает словарь:
-        { "provider_id": "Название услуги", ... }
-        """
-        logger.debug("Запрос списка услуг и поставщиков через API...")
-        payload = {
-            "id": 1,
-            "method": "houseController.getHouseUtilityProviders",
-            "params": {
-                "managementOrganization": house_data.get("managementOrganization"),
-                "fiasHouseCode": house_data.get("fiasHouseCode"),
-                "tkoOrganization": house_data.get("tkoOrganization"),
-                "resourceProvisionOrganizationList": house_data.get("resourceProvisionOrganizationList", [])
-            },
-            "jsonrpc": "2.0"
-        }
-        headers = {"Request-Guid": str(uuid.uuid4()), "Session-Guid": "33fd86c1-a9b5-4657-a0c3-ce74afb4d8c6"}
-
-        service_map = {}
-        try:
-            response = self.client.request("POST", "/api", json=payload, headers=headers)
-            utility_list = response.get("result", {}).get("utilityProviderOrganizations", [])
-
-            for item in utility_list:
-                service_name = item.get("utility", {}).get("name", "Неизвестная услуга")
-                for org in item.get("organizations", []):
-                    org_id = org.get("id")
-                    if org_id:
-                        # Если организация предоставляет несколько услуг, объединяем их через запятую
-                        if org_id in service_map:
-                            if service_name not in service_map[org_id]:
-                                service_map[org_id] += f", {service_name}"
-                        else:
-                            service_map[org_id] = service_name
-
-            logger.debug(f"Построена карта услуг для {len(service_map)} организаций.")
-
-        except Exception as e:
-            logger.warning(f"Не удалось получить карту услуг через API, будем использовать заглушку: {e}")
-
-        return service_map
-
-    def _get_management_org_details(self, org_id: str) -> Optional[ManagementCompany]:
-        # ПРОВЕРКА КЭША
-        if org_id in self.uk_cache:
-            logger.debug(f"УК {org_id} взята из кэша")
-            return self.uk_cache[org_id]
-
-        logger.debug(f"Запрос деталей новой УК по ID: {org_id}")
-        payload = {
-            "id": 1,
-            "method": "houseController.getHouseManagementOrganization",
-            "params": {"id": org_id},
-            "jsonrpc": "2.0"
-        }
-        headers = {
-            "Request-Guid": str(uuid.uuid4()),
-            "Session-Guid": "33fd86c1-a9b5-4657-a0c3-ce74afb4d8c6" # Берем из твоих cookies
-        }
-
-        try:
-            response = self.client.request("POST", "/api", json=payload, headers=headers)
-            result = response.get("result", {}).get("managementOrganization", {})
-
-            contacts = result.get("contacts", {})
-
-            uk_data = ManagementCompany(
-                name=result.get("shortName", ""),
-                url=contacts.get("urls", [{}])[0].get("value", "") or result.get("url", ""),
-                phone=contacts.get("phones", [{}])[0].get("value", ""),
-                email=contacts.get("emails", [{}])[0].get("value", ""),
-                inn=result.get("inn", ""), ogrn=result.get("ogrn", ""), kpp=result.get("kpp", ""),
-                address=result.get("orgAddress", "")
-            )
-
-            # СОХРАНЕНИЕ В КЭШ
-            self.uk_cache[org_id] = uk_data
-            return uk_data
-
-        except Exception as e:
-            logger.error(f"Не удалось получить детали УК {org_id}: {e}")
-            return None
-
-    def _get_provider_details_from_html(self, provider_id: str, house_id: str, provider_type: str, service_type: str, default_name: str) -> Optional[UtilityProvider]:
-        # ПРОВЕРКА КЭША
-        if provider_id in self.provider_cache:
-            logger.debug(f"Поставщик {provider_id} взят из кэша")
-            # Возвращаем копию, чтобы не менять данные в кэше, если вдруг потребуется
-            cached_prov = self.provider_cache[provider_id]
-            # Обновляем только service_type, так как одна компания может оказывать разные услуги в разных домах
-            cached_prov.service_type = service_type
-            return cached_prov
-
-        logger.debug(f"Парсинг страницы нового поставщика {provider_type} ({service_type}): {default_name}")
-        url = f"/{provider_type.lower()}/{provider_id}/{house_id}"
-
-        try:
-            html_content = self.client.get_html(url)
-            soup = BeautifulSoup(html_content, 'html.parser')
-
-            # Ищем заголовок h3 с текстом "Основные реквизиты"
-            h3_tag = soup.find('h3', string=lambda t: t and 'Основные реквизиты' in t)
-            if not h3_tag:
-                prov_data = UtilityProvider(provider_id=provider_id, provider_type=provider_type, service_type=service_type, company_name=default_name)
-                self.provider_cache[provider_id] = prov_data
-                return prov_data
-
-            parent_div = h3_tag.find_parent('div')
-            if not parent_div:
-                prov_data = UtilityProvider(provider_id=provider_id, provider_type=provider_type, service_type=service_type, company_name=default_name)
-                self.provider_cache[provider_id] = prov_data
-                return prov_data
-
-            # --- ПАРСИНГ ДАННЫХ ---
-            name_tag = parent_div.find('h5')
-            company_name = name_tag.get_text(strip=True) if name_tag else default_name
-
-            # ИНН, ОГРН, КПП
-            inn = ogrn = kpp = ""
-            for label in ["ИНН", "ОГРН", "КПП"]:
-                # Ищем span с текстом метки
-                span = parent_div.find('span', string=lambda t: t and label in t)
-                if span and span.parent:
-                    val = span.parent.get_text(strip=True).replace(label, "").strip()
-                    if label == "ИНН": inn = val
-                    elif label == "ОГРН": ogrn = val
-                    elif label == "КПП": kpp = val
-
-            # Адрес (ищем текст "Фактический адрес" и берем следующий div)
-            address = ""
-            factual_label = parent_div.find(string=lambda t: t and "Фактический адрес" in t)
-            if factual_label:
-                next_div = factual_label.find_next('div')
-                if next_div: address = next_div.get_text(strip=True)
-
-            # Email (ищем ссылку с href="mailto:...")
-            email = ""
-            email_a = parent_div.find('a', href=lambda h: h and h.startswith('mailto:'))
-            if email_a: email = email_a['href'].replace('mailto:', '').strip() or email_a.get_text(strip=True)
-
-            # Телефон (ищем ссылку с href="tel:...")
-            phone = ""
-            phone_a = parent_div.find('a', href=lambda h: h and h.startswith('tel:'))
-            if phone_a:
-                # Внутри ссылки может быть div с номером и span с подписью "Аварийная служба"
-                # Берем текст первого div, чтобы получить чистый номер
-                phone_div = phone_a.find('div')
-                phone = phone_div.get_text(strip=True) if phone_div else phone_a['href'].replace('tel:', '').strip()
-
-            # Сайт (ищем любую ссылку, которая НЕ mailto и НЕ tel)
-            website = ""
-            for a_tag in parent_div.find_all('a'):
-                href = a_tag.get('href', '')
-                if href and not href.startswith('mailto:') and not href.startswith('tel:') and not href.startswith('#'):
-                    website = href
-                    break
-            # --- КОНЕЦ ПАРСИНГА ---
-
-            prov_data = UtilityProvider(
-                provider_id=provider_id, provider_type=provider_type, service_type=service_type,
-                company_name=company_name, email=email, phone=phone, url=website,
-                inn=inn, ogrn=ogrn, kpp=kpp, address=address
-            )
-
-            # СОХРАНЕНИЕ В КЭШ
-            self.provider_cache[provider_id] = prov_data
-            logger.info(f"✅ Распарсен и сохранен в кэш: {company_name} | Услуга: {service_type} | Email: {email or 'НЕТ'}")
-            return prov_data
-
-        except Exception as e:
-            logger.error(f"Ошибка при парсинге страницы поставщика {default_name}: {e}")
-            return None
-
-models.py
-from dataclasses import dataclass, field
-from typing import List, Optional
-
-@dataclass
-class ManagementCompany:
-    name: str = ""
-    url: str = ""
-    phone: str = ""
-    email: str = ""
-    inn: str = ""
-    ogrn: str = ""
-    kpp: str = ""
-    address: str = ""
-
-@dataclass
-class UtilityProvider:
-    provider_id: str = ""
-    provider_type: str = ""      # "RSO" или "TKO" или "UO"
-    service_type: str = ""       # Вид услуги (например, "Холодное водоснабжение")
-    company_name: str = ""
-    email: str = ""              # Обязательно
-    phone: str = ""
-    url: str = ""
-    inn: str = ""
-    ogrn: str = ""
-    kpp: str = ""
-    address: str = ""
-
-@dataclass
-class HouseResult:
-    address: str
-    house_id: Optional[str] = None
-
-    # Информация из suggest API
-    found_addresses_count: int = 0
-    all_found_addresses: List[str] = field(default_factory=list)
-    selected_address_formatted: Optional[str] = None
-
-    # Контактная информация
-    uo: Optional[ManagementCompany] = None
-    providers: List[UtilityProvider] = field(default_factory=list)
-
-    # Для отладки (обязательно оставляем, чтобы не ломалось)
-    error: Optional[str] = None
-    raw_search_response: Optional[dict] = None
-    raw_suggest_response: Optional[dict] = None
-
-
-main.py
-import pandas as pd
-from loguru import logger
-from dataclasses import asdict
-from parser.client import GisZhkhClient
-from parser.endpoints import GisAdminAPI
-
-def format_found_addresses(found_addresses: list, selected_address: str) -> str:
+import sqlite3
+import openpyxl
+import ast
+
+def parse_dict_value(val_str):
     """
-    Форматирует список найденных адресов для удобного отображения в Excel.
-    Выбранный адрес помечается как '(выбран)'.
+    Сюда вставь свою логику парсинга словаря.
+    Ниже пример с ast.literal_eval, замени return на то, что тебе нужно.
     """
-    if not found_addresses: return ""
-    formatted = [f"{addr} (ВЫБРАН)" if addr == selected_address else addr for addr in found_addresses]
-    return " | ".join(formatted)
-
-
-def run_parser(input_file: str, output_file: str):
-    logger.add("parser_debug.log", rotation="10 MB", compression="zip", level="DEBUG")
-    logger.info("Запуск парсера ГИС ЖКХ с кэшированием...")
-
     try:
-        df_input = pd.read_excel(input_file)
-    except FileNotFoundError:
-        logger.error(
-            f"Файл {input_file} не найден. Создай его и добавь колонку 'address'."
-        )
+        # Если это строка вида "{'key': 'value'}"
+        parsed_dict = ast.literal_eval(val_str)
+        
+        # Твоя логика переназначения. 
+        # Например, возвращаем строку или забираем конкретное значение:
+        return str(parsed_dict) 
+        # return parsed_dict.get('нужный_ключ', '')
+    except Exception:
+        return val_str # Если не распарсилось, оставляем как было
+
+def update_excel_sheet(db_path, excel_path, sheet_name, table_name, id_col_name='id'):
+    # 1. Открываем Excel-файл
+    wb = openpyxl.load_workbook(excel_path)
+    if sheet_name not in wb.sheetnames:
+        print(f"❌ Лист '{sheet_name}' не найден в файле.")
         return
+        
+    ws = wb[sheet_name]
+    
+    # 2. Находим индекс колонки с ID (ищем в заголовке, 1-я строка)
+    id_col_idx = 1 # По умолчанию считаем, что это колонка A
+    for col in range(1, ws.max_column + 1):
+        cell_val = ws.cell(row=1, column=col).value
+        if cell_val and str(cell_val).lower() == id_col_name.lower():
+            id_col_idx = col
+            break
+            
+    # 3. Ищем последнюю заполненную строку в этой колонке, чтобы получить last_id
+    last_id = 0
+    if ws.max_row and ws.max_row > 1:
+        # Идем с самого низа до 2-й строки (1-я это заголовок)
+        for row in range(ws.max_row, 1, -1): 
+            cell_val = ws.cell(row=row, column=id_col_idx).value
+            if cell_val is not None:
+                last_id = cell_val
+                break
+                
+    # Если Excel вернул float вместо int (например 123.0), приводим к int
+    if isinstance(last_id, float) and last_id.is_integer():
+        last_id = int(last_id)
+            
+    print(f"🔍 [{sheet_name}] Последняя запись имеет {id_col_name} = {last_id}")
+    
+    # 4. Формируем и выполняем SQL-запрос
+    # Используем параметризованный запрос (?) - это безопаснее и корректнее для типов данных
+    query = f"SELECT * FROM {table_name} WHERE {id_col_name} > ?"
+    
+    new_rows = []
+    with sqlite3.connect(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute(query, (last_id,))
+        rows = cursor.fetchall()
+        
+        for row in rows:
+            row_list = list(row)
+            for i, val in enumerate(row_list):
+                if isinstance(val, str) and val.startswith('{'):
+                    row_list[i] = parse_dict_value(val)
+            new_rows.append(row_list)
+            
+    # 5. Дозаписываем данные в Excel и сохраняем
+    if new_rows:
+        for row_data in new_rows:
+            ws.append(row_data) # openpyxl сам найдет следующую пустую строку
+        wb.save(excel_path)
+        print(f"✅ Добавлено {len(new_rows)} новых строк.\n")
+    else:
+        print(f"⏸️ Новых данных нет.\n")
 
-    client = GisZhkhClient()
-    api = GisAdminAPI(client)
-
-    results = []
-
-    for index, row in df_input.iterrows():
-        address = row['address']
-        logger.info(f"Обработка {index + 1}/{len(df_input)}: {address}")
-
-        try:
-            # 1. Ищем дом через suggest API
-            house_data = api.search_house_by_address(address)
-
-            if house_data.house_id:
-                # 2. Получаем детали (УО и Поставщики)
-                house_data = api.get_house_details(house_data)
-
-            logger.info(f"Адрес '{address}': найдено вариантов: {house_data.found_addresses_count}")
-            results.append(house_data)
-
-        except Exception as e:
-            logger.error(f"Критическая ошибка при обработке адреса {address}: {e}")
-            results.append(house_data) # Добавляем с ошибкой, чтобы не терять строку
-
-    client.close()
-    logger.info("Парсинг завершен. Формирование Excel-отчета...")
-
-    # ==========================================
-    # ЛИСТ 1: Основной результат
-    # ==========================================
-    main_rows = []
-    # Находим максимальное количество поставщиков у одного дома, чтобы создать нужное число колонок
-    max_providers = max((len(res.providers) for res in results), default=0)
-
-    for res in results:
-        row = {
-            "Адрес": res.address,
-            "Найдено адресов": res.found_addresses_count,
-            "Варианты адресов": format_found_addresses(res.all_found_addresses, res.selected_address_formatted),
-            "УК Название": res.uo.name if res.uo else "",
-            "УК Почта": res.uo.email if res.uo else "",
-            "Ошибка": res.error or ""
-        }
-        # Динамически добавляем колонки для каждого поставщика
-        for i, prov in enumerate(res.providers, 1):
-            row[f"Услуга_{i}"] = prov.service_type
-            row[f"Компания_{i}"] = prov.company_name
-            row[f"Почта_{i}"] = prov.email
-
-        main_rows.append(row)
-
-    df_main = pd.DataFrame(main_rows)
-
-    # ==========================================
-    # ЛИСТ 2: Реестр УК (из кэша)
-    # ==========================================
-    uk_registry = [asdict(uk) for uk in api.uk_cache.values()]
-    df_uk = pd.DataFrame(uk_registry)
-
-    # ==========================================
-    # ЛИСТ 3: Реестр ЖКХ/Поставщиков (из кэша)
-    # ==========================================
-    provider_registry = [asdict(prov) for prov in api.provider_cache.values()]
-    df_provider = pd.DataFrame(provider_registry)
-
-    # ==========================================
-    # ЛИСТ 4: Дебаг (упрощенный)
-    # ==========================================
-    # Исключаем огромные raw-словари, чтобы файл не весил гигабайты
-    debug_rows = []
-    for res in results:
-        d = asdict(res)
-        d.pop('raw_suggest_response', None)
-        debug_rows.append(d)
-    df_debug = pd.json_normalize(debug_rows)
-
-    # ==========================================
-    # ЗАПИСЬ В EXCEL
-    # ==========================================
-    try:
-        with pd.ExcelWriter(output_file, engine='openpyxl') as writer:
-            df_main.to_excel(writer, sheet_name='Основной_результат', index=False)
-            df_uk.to_excel(writer, sheet_name='Реестр_УК', index=False)
-            df_provider.to_excel(writer, sheet_name='Реестр_Поставщиков', index=False)
-            df_debug.to_excel(writer, sheet_name='Debug', index=False)
-
-        logger.success(f"✅ Отчет успешно сохранен в {output_file}")
-        logger.info(f"Статистика: Обработано домов: {len(results)}, Уникальных УК: {len(api.uk_cache)}, Уникальных поставщиков: {len(api.provider_cache)}")
-
-    except Exception as e:
-        logger.error(f"Ошибка при сохранении Excel файла: {e}")
-        logger.info("Попробуйте закрыть файл output_contacts.xlsx, если он открыт в Excel, и запустить скрипт снова.")
-
-
+# --- Настройка и запуск для 3-х листов ---
 if __name__ == "__main__":
-    run_parser("input_addresses.xlsx", "output_contacts.xlsx")
-
-requirements
-anyio==4.16.0
-beautifulsoup4==4.15.0
-certifi==2026.11.20
-chardet==4.0.0
-colorama==0.4.6
-et-xmlfile==2.0.0
-h11==0.16.0
-httpcore==1.0.9
-httpx==0.29.0
-idna==2.10
-loguru==0.8.0
-numpy==2.5.5
-openpyxl==3.1.5
-pandas==3.1.1
-python-dateutil==4.0.0
-requests==2.25.1
-soupsieve==4.1.3
-tenacity==9.2.1
-typing-extensions==4.16.0
-tzdata==2026.6
-urllib3==1.26.20
-win32-setctime==1.2.1
+    DB_PATH = 'путь/к/твоей/базе.sqlite'
+    EXCEL_PATH = 'путь/к/твоему/файлу.xlsx'
+    
+    # Словарь-маппинг: 'Название листа в Excel': 'Название таблицы в БД'
+    sheets_mapping = {
+        'Лист1': 'table_one',
+        'Лист2': 'table_two',
+        'Лист3': 'table_three',
+    }
+    
+    for sheet, table in sheets_mapping.items():
+        update_excel_sheet(DB_PATH, EXCEL_PATH, sheet, table)
