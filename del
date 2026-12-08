@@ -1,93 +1,66 @@
-import sqlite3
-import openpyxl
-import ast
+class EmailTemplateAdminForm(forms.ModelForm):
+    preview_object = forms.ModelChoiceField(
+        queryset=Request.objects.order_by("-id")[:200],   # ограничь, если объектов много
+        required=False,
+        label="Объект для предпросмотра",
+    )
 
-def parse_dict_value(val_str):
-    """
-    Сюда вставь свою логику парсинга словаря.
-    Ниже пример с ast.literal_eval, замени return на то, что тебе нужно.
-    """
-    try:
-        # Если это строка вида "{'key': 'value'}"
-        parsed_dict = ast.literal_eval(val_str)
-        
-        # Твоя логика переназначения. 
-        # Например, возвращаем строку или забираем конкретное значение:
-        return str(parsed_dict) 
-        # return parsed_dict.get('нужный_ключ', '')
-    except Exception:
-        return val_str # Если не распарсилось, оставляем как было
+    class Meta:
+        model = EmailTemplate
+        fields = "__all__"
 
-def update_excel_sheet(db_path, excel_path, sheet_name, table_name, id_col_name='id'):
-    # 1. Открываем Excel-файл
-    wb = openpyxl.load_workbook(excel_path)
-    if sheet_name not in wb.sheetnames:
-        print(f"❌ Лист '{sheet_name}' не найден в файле.")
-        return
-        
-    ws = wb[sheet_name]
-    
-    # 2. Находим индекс колонки с ID (ищем в заголовке, 1-я строка)
-    id_col_idx = 1 # По умолчанию считаем, что это колонка A
-    for col in range(1, ws.max_column + 1):
-        cell_val = ws.cell(row=1, column=col).value
-        if cell_val and str(cell_val).lower() == id_col_name.lower():
-            id_col_idx = col
-            break
-            
-    # 3. Ищем последнюю заполненную строку в этой колонке, чтобы получить last_id
-    last_id = 0
-    if ws.max_row and ws.max_row > 1:
-        # Идем с самого низа до 2-й строки (1-я это заголовок)
-        for row in range(ws.max_row, 1, -1): 
-            cell_val = ws.cell(row=row, column=id_col_idx).value
-            if cell_val is not None:
-                last_id = cell_val
-                break
-                
-    # Если Excel вернул float вместо int (например 123.0), приводим к int
-    if isinstance(last_id, float) and last_id.is_integer():
-        last_id = int(last_id)
-            
-    print(f"🔍 [{sheet_name}] Последняя запись имеет {id_col_name} = {last_id}")
-    
-    # 4. Формируем и выполняем SQL-запрос
-    # Используем параметризованный запрос (?) - это безопаснее и корректнее для типов данных
-    query = f"SELECT * FROM {table_name} WHERE {id_col_name} > ?"
-    
-    new_rows = []
-    with sqlite3.connect(db_path) as conn:
-        cursor = conn.cursor()
-        cursor.execute(query, (last_id,))
-        rows = cursor.fetchall()
-        
-        for row in rows:
-            row_list = list(row)
-            for i, val in enumerate(row_list):
-                if isinstance(val, str) and val.startswith('{'):
-                    row_list[i] = parse_dict_value(val)
-            new_rows.append(row_list)
-            
-    # 5. Дозаписываем данные в Excel и сохраняем
-    if new_rows:
-        for row_data in new_rows:
-            ws.append(row_data) # openpyxl сам найдет следующую пустую строку
-        wb.save(excel_path)
-        print(f"✅ Добавлено {len(new_rows)} новых строк.\n")
-    else:
-        print(f"⏸️ Новых данных нет.\n")
 
-# --- Настройка и запуск для 3-х листов ---
-if __name__ == "__main__":
-    DB_PATH = 'путь/к/твоей/базе.sqlite'
-    EXCEL_PATH = 'путь/к/твоему/файлу.xlsx'
-    
-    # Словарь-маппинг: 'Название листа в Excel': 'Название таблицы в БД'
-    sheets_mapping = {
-        'Лист1': 'table_one',
-        'Лист2': 'table_two',
-        'Лист3': 'table_three',
+@admin.register(EmailTemplate)
+class EmailTemplateAdmin(admin.ModelAdmin):
+    form = EmailTemplateAdminForm
+    readonly_fields = ("preview_link",)
+
+    class Media:
+        js = ("admin/js/emailtemplate_preview.js",)
+
+    @admin.display(description="Предпросмотр")
+    def preview_link(self, obj):
+        if not obj.pk:
+            return "— (сначала сохраните шаблон)"
+        return format_html(
+            '<a id="preview-link" href="{}" target="_blank" style="display:none">Открыть</a>',
+            reverse("admin:emailtemplate_preview", args=[obj.pk]),
+        )
+
+
+document.addEventListener("DOMContentLoaded", function () {
+    const select = document.getElementById("id_preview_object");
+    const link = document.getElementById("preview-link");
+    if (!select || !link) return;
+    const base = link.getAttribute("href");
+
+    function update() {
+        if (select.value) {
+            link.href = base + "?obj=" + encodeURIComponent(select.value);
+            link.style.display = "";
+        } else {
+            link.style.display = "none";
+        }
     }
-    
-    for sheet, table in sheets_mapping.items():
-        update_excel_sheet(DB_PATH, EXCEL_PATH, sheet, table)
+    select.addEventListener("change", update);
+    update();
+});
+
+
+def preview(self, request, pk):
+    tpl = get_object_or_404(EmailTemplate, pk=pk)
+    obj_id = request.GET.get("obj", "")
+    ctx = (build_mail_context(get_object_or_404(Request, pk=obj_id))
+           if obj_id else DEMO_CONTEXT)
+    subject, html = render_mail(tpl, ctx)
+
+    if request.GET.get("raw"):
+        resp = HttpResponse(html)
+        resp["X-Frame-Options"] = "SAMEORIGIN"
+        return resp
+
+    return HttpResponse(format_html(
+        '<div style="padding:8px;font:14px sans-serif"><b>Тема:</b> {}</div>'
+        '<iframe src="?obj={}&raw=1" style="width:100%;height:calc(100vh - 50px);border:0"></iframe>',
+        subject, obj_id,
+    ))
